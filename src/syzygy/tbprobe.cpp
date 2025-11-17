@@ -592,10 +592,30 @@ int decompress_pairs(PairsData* d, uint64_t idx) {
     // Move to the previous/next block, until we reach the correct block that contains idx,
     // that is when 0 <= offset <= d->blockLength[block]
     while (offset < 0)
+    {
+        // Prevent underflow - block should never go below 0
+        if (block == 0)
+        {
+            // This shouldn't happen with valid tablebase data
+            // Set offset to 0 to use the first block as fallback
+            offset = 0;
+            break;
+        }
         offset += d->blockLength[--block] + 1;
+    }
 
     while (offset > d->blockLength[block])
+    {
+        // Prevent overflow - block should not exceed blocksNum - 1
+        if (block >= d->blocksNum - 1)
+        {
+            // This shouldn't happen with valid tablebase data
+            // Set offset to blockLength to use the last valid position
+            offset = d->blockLength[block];
+            break;
+        }
         offset -= d->blockLength[block++] + 1;
+    }
 
     // Finally, we find the start address of our block of canonical Huffman symbols
     uint32_t* ptr = (uint32_t*) (d->data + (uint64_t(block) * d->sizeofBlock));
@@ -1210,10 +1230,13 @@ void set(T& e, uint8_t* data) {
 // then return its base address, otherwise, try to memory map and init it. Called
 // at every probe, memory map, and init only at first access. Function is thread
 // safe and can be called concurrently.
+
+// Global mutex shared across all template instantiations to prevent race conditions
+// when multiple threads access tablebase files of different types (WDL/DTZ) simultaneously
+static std::mutex tb_mutex;
+
 template<TBType Type>
 void* mapped(TBTable<Type>& e, const Position& pos) {
-
-    static std::mutex mutex;
     // Because TB is the only usage of materialKey, check it here in debug mode
     assert(pos.material_key_is_ok());
 
@@ -1222,7 +1245,7 @@ void* mapped(TBTable<Type>& e, const Position& pos) {
     if (e.ready.load(std::memory_order_acquire))
         return e.baseAddress;  // Could be nullptr if file does not exist
 
-    std::scoped_lock<std::mutex> lk(mutex);
+    std::scoped_lock<std::mutex> lk(tb_mutex);
 
     if (e.ready.load(std::memory_order_relaxed))  // Recheck under lock
         return e.baseAddress;
