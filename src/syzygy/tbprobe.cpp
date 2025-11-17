@@ -29,6 +29,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string_view>
 #include <sys/stat.h>
@@ -201,6 +202,9 @@ class TBFile: public std::ifstream {
     // C:\tb\wdl345;C:\tb\wdl6;D:\tb\dtz345;D:\tb\dtz6
     static std::string Paths;
 
+    // CRITICAL FIX: Add mutex for thread-safe access to Paths
+    static std::mutex PathsMutex;
+
     TBFile(const std::string& f) {
 
 #ifndef _WIN32
@@ -208,7 +212,11 @@ class TBFile: public std::ifstream {
 #else
         constexpr char SepChar = ';';
 #endif
+        // CRITICAL FIX: Protect Paths access with lock
+        std::unique_lock<std::mutex> lock(PathsMutex);
         std::stringstream ss(Paths);
+        lock.unlock();  // Can release after copying Paths
+
         std::string       path;
 
         while (std::getline(ss, path, SepChar))
@@ -314,6 +322,7 @@ class TBFile: public std::ifstream {
 };
 
 std::string TBFile::Paths;
+std::mutex TBFile::PathsMutex;  // CRITICAL FIX: Define the static member
 
 // struct PairsData contains low-level indexing information to access TB data.
 // There are 8, 4, or 2 PairsData records for each TBTable, according to the type
@@ -446,6 +455,9 @@ class TBTables {
     size_t                   foundDTZFiles = 0;
     size_t                   foundWDLFiles = 0;
 
+    // CRITICAL FIX: Add shared mutex for thread-safe access to TBTables
+    mutable std::shared_mutex tbTablesMutex;
+
     void insert(Key key, TBTable<WDL>* wdl, TBTable<DTZ>* dtz) {
         uint32_t homeBucket = uint32_t(key) & (Size - 1);
         Entry    entry{key, wdl, dtz};
@@ -477,6 +489,8 @@ class TBTables {
    public:
     template<TBType Type>
     TBTable<Type>* get(Key key) {
+        // CRITICAL FIX: Use shared lock for concurrent read access
+        std::shared_lock<std::shared_mutex> lock(tbTablesMutex);
         for (const Entry* entry = &hashTable[uint32_t(key) & (Size - 1)];; ++entry)
         {
             if (entry->key == key || !entry->get<Type>())
@@ -485,6 +499,8 @@ class TBTables {
     }
 
     void clear() {
+        // CRITICAL FIX: Use unique lock for exclusive write access
+        std::unique_lock<std::shared_mutex> lock(tbTablesMutex);
         memset(hashTable, 0, sizeof(hashTable));
         wdlTable.clear();
         dtzTable.clear();
@@ -1266,7 +1282,14 @@ void* mapped(TBTable<Type>& e, const Position& pos) {
     if (data)
         set(e, data);
 
+    // CRITICAL FIX: Set ready flag BEFORE releasing the lock to ensure
+    // all initialization is complete before any thread can access the data.
+    // Use memory_order_release to ensure all writes are visible.
     e.ready.store(true, std::memory_order_release);
+
+    // Ensure all writes are visible before returning
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
     return e.baseAddress;
 }
 
@@ -1359,15 +1382,25 @@ WDLScore search(Position& pos, ProbeState* result) {
 
 }  // namespace
 
+// CRITICAL FIX: Add mutex for thread-safe initialization
+static std::mutex init_mutex;
 
 // Called at startup and after every change to
-// "SyzygyPath" UCI option to (re)create the various tables. It is not thread
-// safe, nor it needs to be.
+// "SyzygyPath" UCI option to (re)create the various tables. Must be thread-safe
+// as it can be called while threads are probing.
 void Tablebases::init(const std::string& paths) {
+
+    // CRITICAL FIX: Lock the entire init function to prevent races
+    std::unique_lock<std::mutex> lock(init_mutex);
 
     TBTables.clear();
     MaxCardinality = 0;
-    TBFile::Paths  = paths;
+
+    // CRITICAL FIX: Also lock Paths mutex when writing
+    {
+        std::unique_lock<std::mutex> pathLock(TBFile::PathsMutex);
+        TBFile::Paths = paths;
+    }
 
     if (paths.empty())
         return;
