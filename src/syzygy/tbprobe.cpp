@@ -65,6 +65,10 @@ namespace Stockfish {
 
 namespace {
 
+// CRITICAL FIX: Shared mutex for thread-safe initialization
+// Allows multiple concurrent probes while preventing init during probes
+std::shared_mutex init_mutex;
+
 constexpr int TBPIECES = 7;  // Max number of supported pieces
 constexpr int MAX_DTZ =
   1 << 18;  // Max DTZ supported times 2, large enough to deal with the syzygy TB limit.
@@ -240,7 +244,12 @@ class TBFile: public std::ifstream {
         if (fd == -1)
             return *baseAddress = nullptr, nullptr;
 
-        fstat(fd, &statbuf);
+        // CRITICAL FIX: Check fstat return value
+        if (fstat(fd, &statbuf) != 0)
+        {
+            ::close(fd);
+            return *baseAddress = nullptr, nullptr;
+        }
 
         if (statbuf.st_size % 64 != 16)
         {
@@ -1287,14 +1296,15 @@ void* mapped(TBTable<Type>& e, const Position& pos) {
     // Use memory_order_release to ensure all writes are visible.
     e.ready.store(true, std::memory_order_release);
 
-    // Ensure all writes are visible before returning
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-
     return e.baseAddress;
 }
 
 template<TBType Type, typename Ret = typename TBTable<Type>::Ret>
 Ret probe_table(const Position& pos, ProbeState* result, WDLScore wdl = WDLDraw) {
+
+    // CRITICAL FIX: Take shared lock to prevent init() during probe
+    // This prevents use-after-free when init() clears tables
+    std::shared_lock<std::shared_mutex> probe_lock{init_mutex};
 
     if (pos.count<ALL_PIECES>() == 2)  // KvK
         return Ret(WDLDraw);
@@ -1382,16 +1392,14 @@ WDLScore search(Position& pos, ProbeState* result) {
 
 }  // namespace
 
-// CRITICAL FIX: Add mutex for thread-safe initialization
-static std::mutex init_mutex;
-
 // Called at startup and after every change to
 // "SyzygyPath" UCI option to (re)create the various tables. Must be thread-safe
 // as it can be called while threads are probing.
 void Tablebases::init(const std::string& paths) {
 
-    // CRITICAL FIX: Lock the entire init function to prevent races
-    std::unique_lock<std::mutex> lock(init_mutex);
+    // CRITICAL FIX: Take exclusive lock to prevent concurrent probes
+    // during initialization
+    std::unique_lock<std::shared_mutex> lock(init_mutex);
 
     TBTables.clear();
     MaxCardinality = 0;
