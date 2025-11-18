@@ -59,7 +59,7 @@
 
 using namespace Stockfish::Tablebases;
 
-int Stockfish::Tablebases::MaxCardinality;
+std::atomic<int> Stockfish::Tablebases::MaxCardinality{0};
 
 namespace Stockfish {
 
@@ -464,9 +464,6 @@ class TBTables {
     size_t                   foundDTZFiles = 0;
     size_t                   foundWDLFiles = 0;
 
-    // CRITICAL FIX: Add shared mutex for thread-safe access to TBTables
-    mutable std::shared_mutex tbTablesMutex;
-
     void insert(Key key, TBTable<WDL>* wdl, TBTable<DTZ>* dtz) {
         uint32_t homeBucket = uint32_t(key) & (Size - 1);
         Entry    entry{key, wdl, dtz};
@@ -498,8 +495,7 @@ class TBTables {
    public:
     template<TBType Type>
     TBTable<Type>* get(Key key) {
-        // CRITICAL FIX: Use shared lock for concurrent read access
-        std::shared_lock<std::shared_mutex> lock(tbTablesMutex);
+        // Protected by init_mutex at caller level (probe_table)
         for (const Entry* entry = &hashTable[uint32_t(key) & (Size - 1)];; ++entry)
         {
             if (entry->key == key || !entry->get<Type>())
@@ -508,8 +504,7 @@ class TBTables {
     }
 
     void clear() {
-        // CRITICAL FIX: Use unique lock for exclusive write access
-        std::unique_lock<std::shared_mutex> lock(tbTablesMutex);
+        // Protected by init_mutex at caller level (init())
         memset(hashTable, 0, sizeof(hashTable));
         wdlTable.clear();
         dtzTable.clear();
@@ -552,7 +547,7 @@ void TBTables::add(const std::vector<PieceType>& pieces) {
     file.close();
     foundWDLFiles++;
 
-    MaxCardinality = std::max(int(pieces.size()), MaxCardinality);
+    MaxCardinality.store(std::max(int(pieces.size()), MaxCardinality.load()));
 
     wdlTable.emplace_back(code);
     dtzTable.emplace_back(wdlTable.back());

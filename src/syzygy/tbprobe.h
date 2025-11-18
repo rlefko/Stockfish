@@ -61,7 +61,7 @@ enum ProbeState {
     ZEROING_BEST_MOVE = 2    // Best move zeroes DTZ (capture or pawn move)
 };
 
-extern int MaxCardinality;
+extern std::atomic<int> MaxCardinality;
 
 
 void     init(const std::string& paths);
