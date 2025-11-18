@@ -371,6 +371,7 @@ struct TBTable {
     static constexpr int Sides = Type == WDL ? 2 : 1;
 
     std::atomic_bool ready;
+    std::mutex       mapping_mutex;  // Per-table mutex for thread-safe initialization
     void*            baseAddress;
     uint8_t*         map;
     uint64_t         mapping;
@@ -1251,10 +1252,6 @@ void set(T& e, uint8_t* data) {
 // at every probe, memory map, and init only at first access. Function is thread
 // safe and can be called concurrently.
 
-// Global mutex shared across all template instantiations to prevent race conditions
-// when multiple threads access tablebase files of different types (WDL/DTZ) simultaneously
-static std::mutex tb_mutex;
-
 template<TBType Type>
 void* mapped(TBTable<Type>& e, const Position& pos) {
     // Because TB is the only usage of materialKey, check it here in debug mode
@@ -1265,7 +1262,9 @@ void* mapped(TBTable<Type>& e, const Position& pos) {
     if (e.ready.load(std::memory_order_acquire))
         return e.baseAddress;  // Could be nullptr if file does not exist
 
-    std::scoped_lock<std::mutex> lk(tb_mutex);
+    // Use per-table mutex instead of global mutex to allow concurrent
+    // initialization of different tablebases across multiple threads
+    std::scoped_lock<std::mutex> lk(e.mapping_mutex);
 
     if (e.ready.load(std::memory_order_relaxed))  // Recheck under lock
         return e.baseAddress;
@@ -1297,24 +1296,8 @@ void* mapped(TBTable<Type>& e, const Position& pos) {
 template<TBType Type, typename Ret = typename TBTable<Type>::Ret>
 Ret probe_table(const Position& pos, ProbeState* result, WDLScore wdl = WDLDraw) {
 
-    // Thread-local lock depth tracking to prevent recursive locking deadlock
-    // When search<>() recursively calls probe_table(), we must avoid acquiring
-    // the same shared_lock multiple times on the same thread (undefined behavior)
-    thread_local int lock_depth = 0;
-
-    // RAII guard to ensure lock_depth is always decremented, even with early returns
-    struct DepthGuard {
-        int& depth;
-        explicit DepthGuard(int& d) : depth(d) { ++depth; }
-        ~DepthGuard() { --depth; }
-    };
-    DepthGuard guard{lock_depth};
-
-    // Only acquire lock on first (non-recursive) entry to probe_table()
-    // Recursive calls (lock_depth > 1) skip locking since lock is already held
-    std::unique_ptr<std::shared_lock<std::shared_mutex>> probe_lock;
-    if (lock_depth == 1)
-        probe_lock = std::make_unique<std::shared_lock<std::shared_mutex>>(init_mutex);
+    // Take shared lock to prevent init() from clearing tables during probe
+    std::shared_lock<std::shared_mutex> probe_lock{init_mutex};
 
     if (pos.count<ALL_PIECES>() == 2)  // KvK
         return Ret(WDLDraw);
