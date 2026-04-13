@@ -659,7 +659,7 @@ Value Search::Worker::search(
     Value bestValue, value, eval, maxValue, probCutBeta;
     bool  givesCheck, improving, priorCapture, opponentWorsening;
     bool  capture, ttCapture;
-    int   priorReduction;
+    int   priorReduction, nmpRiskScore;
     Piece movedPiece;
 
     SearchedList capturesSearched;
@@ -727,6 +727,8 @@ Value Search::Worker::search(
     // Step 5. Static evaluation of the position
     Value      unadjustedStaticEval = VALUE_NONE;
     const auto correctionValue      = correction_value(*this, pos, ss);
+    nmpRiskScore                    = int(pos.non_pawn_material() <= 2 * PieceValue[ROOK])
+                  + int(pos.count<PAWN>() <= 10) + int(std::abs(correctionValue) > 6000);
     // Skip early pruning when in check
     if (ss->inCheck)
         ss->staticEval = eval = (ss - 2)->staticEval;
@@ -905,8 +907,10 @@ Value Search::Worker::search(
     }
 
     // Step 9. Null move search with verification search
-    if (cutNode && ss->staticEval >= beta - 16 * depth - 53 * improving + 378 && !excludedMove
-        && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && !is_loss(beta))
+    if (cutNode
+        && ss->staticEval >= beta - 16 * depth - 53 * improving + 378 - 16 * (nmpRiskScore == 0)
+        && !excludedMove && pos.non_pawn_material(us) && ss->ply >= nmpMinPly
+        && !is_loss(beta))
     {
         assert((ss - 1)->currentMove != Move::null());
 
