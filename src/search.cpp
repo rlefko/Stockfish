@@ -1887,9 +1887,16 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
     static constexpr std::array<ConthistBonus, 6> conthist_bonuses = {
       {{1, 1071}, {2, 753}, {3, 329}, {4, 539}, {5, 124}, {6, 434}}};
 
-    // Multipliers for positive history consistency
-    constexpr int CMHCMultipliers[] = {96, 100, 100, 100, 115, 118, 129};
-    int           positiveCount     = 0;
+    const int maxAgreementIdx = ss->inCheck ? 2 : 3;
+    int       positiveCount   = 0;
+
+    for (int agreementIdx = 1; agreementIdx <= maxAgreementIdx; ++agreementIdx)
+        if (((ss - agreementIdx)->currentMove).is_ok()
+            && (*(ss - agreementIdx)->continuationHistory)[pc][to] > 0)
+            positiveCount++;
+
+    constexpr int CMHCMultipliers[] = {96, 100, 108, 112};
+    const int     multiplier        = bonus > 0 ? CMHCMultipliers[std::min(positiveCount, 3)] : 100;
 
     for (const auto [i, weight] : conthist_bonuses)
     {
@@ -1900,10 +1907,6 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
         if (((ss - i)->currentMove).is_ok())
         {
             auto& historyEntry = (*(ss - i)->continuationHistory)[pc][to];
-            if (historyEntry > 0)
-                positiveCount++;
-
-            int multiplier = CMHCMultipliers[positiveCount];
             historyEntry << (bonus * weight * multiplier / 131072) + 73 * (i < 2);
         }
     }
